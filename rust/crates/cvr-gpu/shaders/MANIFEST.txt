@@ -45,7 +45,9 @@ fsr3_dilate_cs.dxil  cs_6_0  7048 bytes  fsr3::dilate  {"cb0", "t0", "t1", "u0",
 fsr3_dilate_resolve_cs.dxil  cs_6_0  3796 bytes  fsr3::dilate_resolve  {"cb0", "u2", "u3"}
 fsr3_warp_cs.dxil  cs_6_0  5276 bytes  fsr3::warp  {"cb0", "s0", "t0", "t1", "u0"}
 nr_encode_cs.dxil  cs_6_0  4652 bytes  neural_render::encode  {"cb0", "t0", "u0"}
-nr_decode_cs.dxil  cs_6_0  5048 bytes  neural_render::decode  {"cb0", "t0", "u0"}
+nr_decode_cs.dxil  cs_6_0  5104 bytes  neural_render::decode  {"cb0", "t0", "u0"}
+nr_decode_soft_cs.dxil  cs_6_0  5392 bytes  neural_render::decode_soft  {"cb0", "t0", "u0"}
+nr_shift_motion_cs.dxil  cs_6_0  4276 bytes  neural_render::shift_motion  {"cb0", "t0", "u0"}
 mirror_vs.dxil  vs_6_0  3136 bytes  mirror::vs  {}
 mirror_ps.dxil  ps_6_0  5636 bytes  mirror::ps  {"cb0", "t0"}
 lens_mask_ps.dxil  ps_6_0  4768 bytes  optics::lens_mask  {"cb0", "cb4"}

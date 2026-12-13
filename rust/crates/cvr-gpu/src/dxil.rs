@@ -67,6 +67,8 @@ dxil! {
     FSR3_WARP_CS = "fsr3_warp_cs";
     NR_ENCODE_CS = "nr_encode_cs";
     NR_DECODE_CS = "nr_decode_cs";
+    NR_DECODE_SOFT_CS = "nr_decode_soft_cs";
+    NR_SHIFT_MOTION_CS = "nr_shift_motion_cs";
     MIRROR_VS = "mirror_vs";
     MIRROR_PS = "mirror_ps";
     LENS_MASK_PS = "lens_mask_ps";
