@@ -215,12 +215,25 @@ unsafe fn floats_round_trip(p: Params) -> bool {
 }
 
 // ---- the colour codec -----------------------------------------------------------------------------------------------
-/// Two descriptors a pass, four passes a frame: reused after 32 frames.
+/// Two descriptors a pass, at most eight passes a frame: reused after 16 frames.
 const CODEC_RING: usize = 256;
+/// b0: W, H, paper white, colour strength, the offset (x, y), the soft edge in pixels, the soft sides. The motion shift
+/// reads the two floats as its shift.
+const CODEC_CONSTANTS: usize = 8;
+#[derive(Clone, Copy)]
+enum Pass {
+    Encode,
+    Decode,
+    DecodeSoft,
+    Shift,
+}
 struct Codec {
     root: ID3D12RootSignature,
     encode: ID3D12PipelineState,
     decode: ID3D12PipelineState,
+    /// Foveated: the decode with a soft edge, and the region's motion vectors moved with it.
+    decode_soft: ID3D12PipelineState,
+    shift: ID3D12PipelineState,
     heap: ID3D12DescriptorHeap,
     step: usize,
     ring: usize,
@@ -240,7 +253,7 @@ impl Codec {
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 6 },
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: CODEC_CONSTANTS as u32 },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
@@ -268,8 +281,7 @@ impl Codec {
         };
         // main's HLSL (src/Render/NeuralRender.cpp), or the codec made from Rust (rust/shaders/passes/src/
         // neural_render.rs) with CVR_SHADER_RUST=1
-        let make = |dxil: &'static [u8]| -> Option<ID3D12PipelineState> {
-            let entry = if dxil.as_ptr() == cvr_gpu::dxil::NR_ENCODE_CS.as_ptr() { "Encode" } else { "Decode" };
+        let make = |dxil: &'static [u8], entry: &str| -> Option<ID3D12PipelineState> {
             let code = cvr_gpu::dxil::pick(dxil, || crate::fsr3_shaders::compile_cs(crate::fsr3_shaders::CODEC, entry, "nr"))?;
             let p = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: core::mem::transmute_copy(&root),
@@ -278,7 +290,12 @@ impl Codec {
             };
             device.CreateComputePipelineState::<ID3D12PipelineState>(&p).ok()
         };
-        let (Some(encode), Some(decode)) = (make(cvr_gpu::dxil::NR_ENCODE_CS), make(cvr_gpu::dxil::NR_DECODE_CS)) else {
+        let (Some(encode), Some(decode), Some(decode_soft), Some(shift)) = (
+            make(cvr_gpu::dxil::NR_ENCODE_CS, "Encode"),
+            make(cvr_gpu::dxil::NR_DECODE_CS, "Decode"),
+            make(cvr_gpu::dxil::NR_DECODE_SOFT_CS, "DecodeSoft"),
+            make(cvr_gpu::dxil::NR_SHIFT_MOTION_CS, "ShiftMotion"),
+        ) else {
             log("[nr] codec PSO failed\n");
             return None;
         };
@@ -294,7 +311,7 @@ impl Codec {
         };
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         log("[nr] codec ready\n");
-        Some(Codec { root, encode, decode, heap, step, ring: 0 })
+        Some(Codec { root, encode, decode, decode_soft, shift, heap, step, ring: 0 })
     }
 
     /// One pass, `src` (SRV) -> `dst` (UAV), each viewed in its own format; the caller has them in those states.
@@ -303,15 +320,13 @@ impl Codec {
         &mut self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
-        encode: bool,
+        pass: Pass,
         src: &ID3D12Resource,
         src_format: DXGI_FORMAT,
         dst: &ID3D12Resource,
         dst_format: DXGI_FORMAT,
         size: [u32; 2],
-        offset: [u32; 2],
-        paper_white: f32,
-        color_strength: f32,
+        k: [u32; CODEC_CONSTANTS],
     ) {
         let slot = (self.ring % (CODEC_RING / 2)) * 2;
         self.ring = self.ring.wrapping_add(1);
@@ -334,9 +349,13 @@ impl Codec {
         device.CreateUnorderedAccessView(dst, None::<&ID3D12Resource>, Some(&uv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + self.step });
         list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
         list.SetComputeRootSignature(&self.root);
-        list.SetPipelineState(if encode { &self.encode } else { &self.decode });
-        let k = [size[0], size[1], paper_white.to_bits(), color_strength.to_bits(), offset[0], offset[1]];
-        list.SetComputeRoot32BitConstants(0, 6, k.as_ptr().cast(), 0);
+        list.SetPipelineState(match pass {
+            Pass::Encode => &self.encode,
+            Pass::Decode => &self.decode,
+            Pass::DecodeSoft => &self.decode_soft,
+            Pass::Shift => &self.shift,
+        });
+        list.SetComputeRoot32BitConstants(0, CODEC_CONSTANTS as u32, k.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, gpu);
         list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
     }
@@ -380,6 +399,9 @@ struct Ngx {
     started: bool,
 }
 
+/// Presents after which a context of another size is released.
+const RETIRE_FRAMES: u32 = 8;
+
 /// The NGX application id the runtime is started with: the generic one the working direct callers pass (OptiScaler's).
 const NR_APPLICATION_ID: u64 = 0x2448_0451;
 /// The port's helper, in the port's folder.
@@ -400,6 +422,11 @@ struct Context {
     broken: bool,
     /// Its first evaluate resets the history.
     fresh: bool,
+    /// Foveated: the region last evaluated, and the region's motion vectors moved with it (made at the first move).
+    history: crate::nr_fovea::History,
+    moved_motion: Option<ID3D12Resource>,
+    /// The Present count it was last asked for in.
+    used: u32,
     /// The Present count it was created in: its first evaluate waits for the next frame (a feature created and
     /// evaluated in one command list is how the working callers hung the GPU).
     created: u32,
@@ -624,16 +651,36 @@ impl State {
     /// The NR feature of `handle` at this size: found, or made (its parameter object filled for a native pass -- colour
     /// and output the same size, Upscaling 0: the upscaling contract was refused, 0xBAD00005).
     unsafe fn context_for(&mut self, handle: usize, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, w: u32, h: u32) -> Option<usize> {
+        let now = PRESENT_FRAME.load(Relaxed);
+        // A region's size is the feature's size: after a change the old one's textures and history are only memory.
+        // Kept a few frames, for the commands still in flight.
+        let mut retiring = false;
+        for i in 0..self.contexts.len() {
+            let c = &self.contexts[i];
+            if c.handle == handle && (c.w != w || c.h != h) {
+                if now.wrapping_sub(c.used) > RETIRE_FRAMES {
+                    self.release_context(i, "the size changed");
+                } else {
+                    retiring = true;
+                }
+            }
+        }
         let mut free = None;
-        for (i, c) in self.contexts.iter().enumerate() {
+        for (i, c) in self.contexts.iter_mut().enumerate() {
             // The game may still have commands in flight at the old extent: its release retires every context of the
             // handle.
             if c.handle == handle && c.w == w && c.h == h {
+                c.used = now;
                 return Some(i);
             }
             if c.handle == 0 && free.is_none() {
                 free = Some(i);
             }
+        }
+        // The new size waits for the old one's release: both at once can be more video memory than there is. The eye
+        // shows the game's own picture until then.
+        if retiring {
+            return None;
         }
         let index = match free {
             Some(i) => i,
@@ -696,15 +743,15 @@ impl State {
             }
             return None;
         }
-        let color = texture(device, w, h, w!("CVR_NR_Proxy"));
-        let output = texture(device, w, h, w!("CVR_NR_Result"));
+        let color = texture(device, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, w!("CVR_NR_Proxy"));
+        let output = texture(device, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, w!("CVR_NR_Result"));
         if self.codec.is_none() && !self.codec_tried {
             self.codec_tried = true;
             self.codec = Codec::new(device);
         }
         let broken = color.is_none() || output.is_none() || self.codec.is_none();
         let created = PRESENT_FRAME.load(Relaxed);
-        self.contexts[index] = Context { handle, feature: feature as usize, params: params as usize, color, output, w, h, broken, fresh: true, created };
+        self.contexts[index] = Context { handle, feature: feature as usize, params: params as usize, color, output, w, h, broken, fresh: true, created, history: None, moved_motion: None, used: created };
         put!(CyberpunkVR_NrContexts, self.live());
         let after = self.vram(device.GetAdapterLuid());
         let now = windows::Win32::System::SystemInformation::GetLocalTime();
@@ -772,7 +819,7 @@ unsafe fn set_tuning(p: Params) {
     p.set_uint(c"DLSSNR.Style", get!(CyberpunkVR_NrStyle).max(0) as u32);
 }
 
-unsafe fn texture(device: &ID3D12Device, w: u32, h: u32, name: PCWSTR) -> Option<ID3D12Resource> {
+unsafe fn texture(device: &ID3D12Device, w: u32, h: u32, format: DXGI_FORMAT, name: PCWSTR) -> Option<ID3D12Resource> {
     let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let rd = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -780,7 +827,7 @@ unsafe fn texture(device: &ID3D12Device, w: u32, h: u32, name: PCWSTR) -> Option
         Height: h,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ..Default::default()
@@ -813,22 +860,24 @@ unsafe fn codec_reads(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     })
 }
 
-/// Where an eye is in the resources its evaluate hands NGX.
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub struct EyeArea {
-    pub left: u32,
-    pub top: u32,
-    pub width: u32,
-    pub height: u32,
+pub use crate::nr_fovea::{EyeArea, EyeAreas};
+
+/// A foveated pass's own part.
+#[derive(Clone, Copy)]
+struct Foveated {
+    step: crate::nr_fovea::Step,
+    edge: f32,
+    sides: u32,
 }
-/// The eye's output, depth and motion areas (in pixels of each resource) and the motion scale its DLSS was given.
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub struct EyeAreas {
-    pub color: EyeArea,
-    pub output: EyeArea,
-    pub depth: EyeArea,
-    pub motion: EyeArea,
-    pub motion_scale: [f32; 2],
+
+/// The format a motion resource is read in and its moved copy made in, None for one the shift cannot write.
+fn motion_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match format {
+        DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_TYPELESS => Some(DXGI_FORMAT_R16G16_FLOAT),
+        DXGI_FORMAT_R32G32_FLOAT | DXGI_FORMAT_R32G32_TYPELESS => Some(DXGI_FORMAT_R32G32_FLOAT),
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        _ => None,
+    }
 }
 
 /// One eye's pass.
@@ -843,6 +892,10 @@ struct Job<'a> {
     motion_area: EyeArea,
     depth: &'a ID3D12Resource,
     depth_area: EyeArea,
+    /// The whole eye's motion size, what the scale is taken from (motion_area may be a region of it).
+    motion_full: [u32; 2],
+    /// Foveated: the region's history step, its soft edge in output pixels and which sides have one.
+    foveated: Option<Foveated>,
     /// The eye's DLSS scale, 1 without engine stereo.
     motion_scale: [f32; 2],
     /// 0 left (or the one picture), 1 right.
@@ -869,17 +922,34 @@ impl State {
         stamp(self, 0);
         transition(j.list, j.output, uav, read);
         let Some(codec) = self.codec.as_mut() else { return true };
-        codec.run(j.device, j.list, true, j.output, j.format, &color, DXGI_FORMAT_R16G16B16A16_FLOAT, [w, h], j.at, paper_white, 1.0);
+        let k = [w, h, paper_white.to_bits(), 1.0f32.to_bits(), j.at[0], j.at[1], 0, 0];
+        codec.run(j.device, j.list, Pass::Encode, j.output, j.format, &color, DXGI_FORMAT_R16G16B16A16_FLOAT, [w, h], k);
         transition(j.list, j.output, read, uav);
         uav_barrier(j.list, &color);
+        // Foveated: the region moved since the last evaluate -> its motion vectors moved with it, in a copy
+        let mut reset = false;
+        let mut moved: Option<ID3D12Resource> = None;
+        match j.foveated.map(|f| f.step) {
+            Some(crate::nr_fovea::Step::Reset) => reset = true,
+            Some(crate::nr_fovea::Step::Shift(by)) => {
+                moved = self.shift_motion(index, j, by);
+                reset = moved.is_none();
+            }
+            _ => {}
+        }
         stamp(self, 1);
 
         let p = params;
         p.set_ptr(c"DLSSNR.Color", color.as_raw());
         p.set_ptr(c"DLSSNR.Output", result.as_raw());
-        p.set_ptr(c"DLSSNR.MVec", j.motion.as_raw());
+        p.set_ptr(c"DLSSNR.MVec", moved.as_ref().unwrap_or(j.motion).as_raw());
         p.set_ptr(c"DLSSNR.Depth", j.depth.as_raw());
-        let (d, m) = (j.depth_area, j.motion_area);
+        let d = j.depth_area;
+        // the moved copy holds the region alone, at its origin
+        let m = match moved {
+            Some(_) => EyeArea { left: 0, top: 0, ..j.motion_area },
+            None => j.motion_area,
+        };
         for (name, v) in [
             (c"Width", w),
             (c"Height", h),
@@ -914,7 +984,7 @@ impl State {
         p.set_float(c"DLSSNR.Scale", 1.0);
         p.set_uint(c"DLSSNR.Upscaling", 0);
         // A wrong motion scale is moving colour noise: the history reprojects with MVec * scale, in pixels.
-        let (render_x, render_y) = (j.motion_scale[0] * m.width as f32, j.motion_scale[1] * m.height as f32);
+        let (render_x, render_y) = (j.motion_scale[0] * j.motion_full[0] as f32, j.motion_scale[1] * j.motion_full[1] as f32);
         let (base_x, base_y) = match get!(CyberpunkVR_NrMVecScaleMode) {
             1 => (render_x, render_y),
             2 => (-render_x, -render_y),
@@ -926,7 +996,7 @@ impl State {
         p.set_uint(c"DLSSNR.DepthInverted", u32::from(get!(CyberpunkVR_NrDepthConversion) != 1));
         p.set_uint(c"DLSSNR.Enabled", 1);
         let fresh = self.contexts[index].fresh;
-        p.set_uint(c"DLSSNR.Reset", u32::from(get!(CyberpunkVR_NrReset) != 0 || fresh));
+        p.set_uint(c"DLSSNR.Reset", u32::from(get!(CyberpunkVR_NrReset) != 0 || fresh || reset));
         self.contexts[index].fresh = false;
         set_tuning(p);
         p.set_uint(c"DLSSNR.UICorrection", 0);
@@ -937,6 +1007,9 @@ impl State {
         // the runtime's own evaluate, through the helper
         let r = cvr_engine::code::guarded_call4(n.evaluate, j.list.as_raw(), feature as *mut c_void, params.0, core::ptr::null_mut());
         let Some(r) = r.map(|r| r as usize as u32) else { return false };
+        if let Some(moved) = &moved {
+            transition(j.list, moved, read, uav);
+        }
         stamp(self, 2);
         put!(CyberpunkVR_NrLastResult, r);
         if self.evaluate_logs < 6 {
@@ -955,7 +1028,12 @@ impl State {
         let intensity = get!(CyberpunkVR_NrIntensity).clamp(0.0, 2.0);
         let blend = get!(CyberpunkVR_NrColorStrength).clamp(0.0, 1.0) * if intensity <= 0.0 { 0.0 } else { intensity.max(1.0) };
         if let Some(codec) = self.codec.as_mut() {
-            codec.run(j.device, j.list, false, &result, DXGI_FORMAT_R16G16B16A16_FLOAT, j.output, j.format, [w, h], j.at, paper_white, blend);
+            let (pass, edge, sides) = match j.foveated {
+                Some(f) => (Pass::DecodeSoft, f.edge, f.sides),
+                None => (Pass::Decode, 0.0, 0),
+            };
+            let k = [w, h, paper_white.to_bits(), blend.to_bits(), j.at[0], j.at[1], edge.to_bits(), sides];
+            codec.run(j.device, j.list, pass, &result, DXGI_FORMAT_R16G16B16A16_FLOAT, j.output, j.format, [w, h], k);
         }
         transition(j.list, &result, read, uav);
         stamp(self, 3);
@@ -963,6 +1041,32 @@ impl State {
             t.resolve(j.list, j.frame, j.eye);
         }
         true
+    }
+
+    /// The region's motion vectors plus `by`, in the context's own texture, left readable. None when it cannot be made.
+    unsafe fn shift_motion(&mut self, index: usize, j: &Job, by: [f32; 2]) -> Option<ID3D12Resource> {
+        let source = j.motion.GetDesc().Format;
+        let Some(format) = motion_format(source) else {
+            static SAID: AtomicU8 = AtomicU8::new(0);
+            if SAID.swap(1, Relaxed) == 0 {
+                log(&format!("[nr] motion format {}: it cannot be moved with the region, so each move resets the history\n", source.0));
+            }
+            return None;
+        };
+        let a = j.motion_area;
+        let c = &mut self.contexts[index];
+        let fits = c.moved_motion.as_ref().is_some_and(|t| {
+            let d = t.GetDesc();
+            d.Width == u64::from(a.width) && d.Height == a.height && d.Format == format
+        });
+        if !fits {
+            c.moved_motion = texture(j.device, a.width, a.height, format, w!("CVR_NR_Motion"));
+        }
+        let target = c.moved_motion.clone()?;
+        let k = [a.width, a.height, by[0].to_bits(), by[1].to_bits(), a.left, a.top, 0, 0];
+        self.codec.as_mut()?.run(j.device, j.list, Pass::Shift, j.motion, format, &target, format, [a.width, a.height], k);
+        transition(j.list, &target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Some(target)
     }
 
     /// Present thread: the passes recorded 8 Presents ago, summed and published once a second.
@@ -1119,28 +1223,46 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
     if s.ngx.is_none() {
         return;
     }
-    let (w, h) = (areas.output.width, areas.output.height);
+    let fovea = crate::nr_fovea::settings();
+    let plan = if fovea.enabled {
+        let (axis, offset) = region_centre(eye, per_eye, fovea);
+        let Some(plan) = crate::nr_fovea::plan(&areas, fovea, axis, offset) else { return };
+        Some(plan)
+    } else {
+        None
+    };
+    let (output_area, motion_area, depth_area) =
+        plan.map_or((areas.output, areas.motion, areas.depth), |p| (p.output, p.motion, p.depth));
+    let (w, h) = (output_area.width, output_area.height);
     let Some(index) = s.context_for(handle as usize, &device, list, w, h) else { return };
     let c = &s.contexts[index];
     // made in this frame: its set-up goes through the game's submit first, the first evaluate is the next frame's
     if c.broken || c.w != w || c.h != h || c.created == frame {
         return;
     }
+    let history = c.history;
     if s.timer.is_none() && !s.timer_tried {
         s.timer_tried = true;
         s.timer = Timer::new(&device);
     }
     let eye = usize::from(eye == 1);
+    let foveated = plan.map(|p| Foveated {
+        step: crate::nr_fovea::step(history, p.region, p.render, areas.motion_scale),
+        edge: crate::nr_fovea::edge_pixels(p.region, fovea.edge_percent),
+        sides: crate::nr_fovea::soft_sides(p.region, areas.output.width, areas.output.height),
+    });
     let job = Job {
         list,
         device: &device,
         output: &output,
         format: od.Format,
-        at: [areas.output.left, areas.output.top],
+        at: [output_area.left, output_area.top],
         motion: &motion,
-        motion_area: areas.motion,
+        motion_area,
         depth: &depth,
-        depth_area: areas.depth,
+        depth_area,
+        motion_full: [areas.motion.width, areas.motion.height],
+        foveated,
         motion_scale: areas.motion_scale,
         eye,
         frame,
@@ -1150,12 +1272,27 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
             let mut evals = get!(CyberpunkVR_NrEvals);
             evals[eye] = evals[eye].wrapping_add(1);
             put!(CyberpunkVR_NrEvals, evals);
+            s.contexts[index].history = plan.map(|p| (p.region, p.render));
             PASSES_SINCE_PRESENT.fetch_add(1, Relaxed);
         }
     } else {
         log("[nr] evaluate FAULTED -- NR stopped\n");
         fault(6);
     }
+}
+
+/// Where the region is centred and the fixed offset still to apply: the gaze when it is tracked, else the eye's lens
+/// axis moved by foveated rendering's centre offsets. Without engine stereo the one picture's middle.
+fn region_centre(eye: i32, per_eye: bool, fovea: crate::nr_fovea::Settings) -> ([f32; 2], [f32; 2]) {
+    let shared = crate::foveated::cvr_foveated_get_settings();
+    let offset = [shared.offset_x_percent, shared.offset_y_percent];
+    if !per_eye {
+        return ([0.5, 0.5], offset);
+    }
+    let eye = usize::from(eye == 1);
+    let axis = crate::foveated::eye_axis(eye);
+    let (gaze, ..) = crate::eye_gaze::resolve_eye_center(eye, axis, fovea.width_percent, fovea.height_percent, offset[0], offset[1]);
+    gaze.map_or((axis, offset), |gaze| (gaze, [0.0; 2]))
 }
 
 // ---- the detours ----------------------------------------------------------------------------------------------------
@@ -1426,6 +1563,7 @@ pub fn draw_controls() {
         let n = get!(CyberpunkVR_NrContexts);
         ui::text_colored(green, c"Running: %d eye context%s", &[Arg::I(n), Arg::S(if n == 1 { c"".as_ptr() } else { c"s".as_ptr() })]);
     }
+    draw_foveation();
     if get!(CyberpunkVR_NrEnable) == 0 {
         return;
     }
@@ -1495,6 +1633,34 @@ pub fn draw_controls() {
     ui::tooltip(c"How much of the neural render's picture replaces the game's: 0 = none, 1 = all.");
     slider(c"Scene paper white", &raw mut CyberpunkVR_NrPaperWhite, 0.1, 4.0, c"%.2f");
     ui::tooltip(c"The scene brightness taken as white when the HDR picture is mapped for the model.");
+}
+
+/// The section's foveation controls. A slider's value is applied when it is let go: each size is its own NR feature.
+fn draw_foveation() {
+    use crate::ui;
+    static PENDING: Mutex<Option<crate::nr_fovea::Settings>> = Mutex::new(None);
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = crate::nr_fovea::settings();
+    let mut shown = pending.unwrap_or(applied);
+    let mut changed = ui::checkbox(c"Foveated neural render", &mut shown.enabled);
+    ui::tooltip(c"Runs the model on a region of each eye only; outside it is the game's own DLSS picture.\nThe region follows Region tracking and the centre offsets under Foveated rendering.");
+    let mut held = false;
+    ui::begin_disabled(!shown.enabled);
+    changed |= ui::slider_float(c"NR center width", &mut shown.width_percent, crate::nr_fovea::MIN_SIZE, 100.0, c"%.0f %%");
+    held |= ui::is_item_active();
+    changed |= ui::slider_float(c"NR center height", &mut shown.height_percent, crate::nr_fovea::MIN_SIZE, 100.0, c"%.0f %%");
+    held |= ui::is_item_active();
+    changed |= ui::slider_float(c"NR edge blend", &mut shown.edge_percent, 0.0, crate::nr_fovea::MAX_EDGE, c"%.0f %%");
+    held |= ui::is_item_active();
+    ui::end_disabled();
+    if changed {
+        *pending = Some(shown);
+    }
+    if !held {
+        if let Some(s) = pending.take() {
+            crate::nr_fovea::set_settings(s);
+        }
+    }
 }
 
 #[cfg(test)]

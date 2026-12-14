@@ -239,6 +239,8 @@ const SHADERS: &[Shader] = &[
     // neural_render.rs (main's 2e123a4a3): b0 the parameters (6 root constants), t0 the source, u0 the destination
     Shader { entry: "neural_render::encode", out: "nr_encode_cs", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::U(0))] },
     Shader { entry: "neural_render::decode", out: "nr_decode_cs", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::U(0))] },
+    Shader { entry: "neural_render::decode_soft", out: "nr_decode_soft_cs", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::U(0))] },
+    Shader { entry: "neural_render::shift_motion", out: "nr_shift_motion_cs", bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::U(0))] },
     // mirror.rs: b0 the time (one root constant), t0 the mirror texture (s0 static, unused by the pass)
     Shader { entry: "mirror::vs", out: "mirror_vs", bindings: &[] },
     Shader { entry: "mirror::ps", out: "mirror_ps", bindings: &[(0, Reg::B(0)), (1, Reg::T(0))] },

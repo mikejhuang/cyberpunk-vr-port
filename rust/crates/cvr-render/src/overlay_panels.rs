@@ -2041,9 +2041,10 @@ pub unsafe extern "C" fn cvr_draw_live_controls_general(
         let fl_active = crate::foveated_lighting::resolve(fl).any_active();
         let dlss_or_fsr = foveated.mode != 0 || fsr_mode != 0;
         let vrs_active = v.mode != 0;
-        let any_foveated = dlss_or_fsr || fl_active || vrs_active;
+        let nr_active = crate::nr_fovea::enabled();
+        let any_foveated = dlss_or_fsr || fl_active || vrs_active || nr_active;
         // Foveated FSR and non-stereo (AER) VRS use a fixed crop; DLSS, foveated lighting, and engine-stereo VRS follow OpenXR eye gaze.
-        let any_eye_tracked = foveated.mode != 0 || fl_active || (vrs_active && stereo_vrs);
+        let any_eye_tracked = foveated.mode != 0 || fl_active || nr_active || (vrs_active && stereo_vrs);
         let any_fixed_only = fsr_mode != 0 || (vrs_active && !stereo_vrs);
         ui::begin_disabled(!any_eye_tracked);
         let mut region_tracking = i32::from(crate::eye_gaze::get_settings().enabled != 0);

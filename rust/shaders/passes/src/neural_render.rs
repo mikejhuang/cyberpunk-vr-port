@@ -9,7 +9,10 @@
 //!   a model output blown up or collapsed written back frame after frame is what a driver reports as a GPU hang), a
 //!   proxy collapsed to black keeping the game's pixel, blended by the colour strength.
 //!
-//! Bindings (descriptor set 0): 0 the parameters (b0, 6 root constants), 1 t0 the source, 2 u0 the destination (the
+//!   DECODE SOFT (foveated, nr_fovea.rs): the decode, its strength falling off toward the region's inner sides.
+//!   SHIFT MOTION (foveated): the region's motion vectors plus how far the region moved.
+//!
+//! Bindings (descriptor set 0): 0 the parameters (b0, 8 root constants), 1 t0 the source, 2 u0 the destination (the
 //! decode loads it too: RGBA16F, or R11G11B10 where the device can load it typed).
 use spirv_std::glam::{UVec2, UVec3, Vec3, Vec4};
 #[cfg(target_arch = "spirv")]
@@ -19,7 +22,8 @@ use spirv_std::{spirv, Image};
 type Texture = Image!(2D, type = f32, sampled);
 type Target = Image!(2D, format = rgba16f, sampled = false);
 
-/// b0: uint W, H; float PaperWhite, ColorStrength; uint OffX, OffY.
+/// b0: uint W, H; float PaperWhite, ColorStrength; uint OffX, OffY; float Feather; uint Sides. The motion shift reads
+/// PaperWhite and ColorStrength as its shift.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Params {
@@ -29,6 +33,8 @@ pub struct Params {
     pub color_strength: f32,
     pub off_x: u32,
     pub off_y: u32,
+    pub feather: f32,
+    pub sides: u32,
 }
 
 fn saturate(v: f32) -> f32 {
@@ -90,9 +96,61 @@ pub fn decode(
     if id.x >= k.width || id.y >= k.height {
         return;
     }
-    let g = UVec2::new(id.x + k.off_x, id.y + k.off_y);
+    decode_at(UVec2::new(id.x, id.y), k.color_strength.max(0.0), k, source, target);
+}
+
+#[spirv(compute(threads(8, 8, 1)))]
+pub fn decode_soft(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] k: &Params,
+    #[spirv(descriptor_set = 0, binding = 1)] source: &Texture,
+    #[spirv(descriptor_set = 0, binding = 2)] target: &Target,
+) {
+    if id.x >= k.width || id.y >= k.height {
+        return;
+    }
+    let mut w = 1.0;
+    if k.feather > 0.0 {
+        let px = id.x as f32 + 0.5;
+        let py = id.y as f32 + 0.5;
+        let mut d = k.feather;
+        if k.sides & 1 != 0 {
+            d = d.min(px);
+        }
+        if k.sides & 2 != 0 {
+            d = d.min(py);
+        }
+        if k.sides & 4 != 0 {
+            d = d.min(k.width as f32 - px);
+        }
+        if k.sides & 8 != 0 {
+            d = d.min(k.height as f32 - py);
+        }
+        let t = saturate(d / k.feather);
+        w = t * t * (3.0 - 2.0 * t);
+    }
+    decode_at(UVec2::new(id.x, id.y), k.color_strength.max(0.0) * w, k, source, target);
+}
+
+#[spirv(compute(threads(8, 8, 1)))]
+pub fn shift_motion(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] k: &Params,
+    #[spirv(descriptor_set = 0, binding = 1)] source: &Texture,
+    #[spirv(descriptor_set = 0, binding = 2)] target: &Target,
+) {
+    if id.x >= k.width || id.y >= k.height {
+        return;
+    }
+    let m: Vec4 = source.fetch(UVec2::new(id.x + k.off_x, id.y + k.off_y));
+    let moved = Vec4::new(m.x + k.paper_white, m.y + k.color_strength, m.z, m.w);
+    unsafe { target.write(UVec2::new(id.x, id.y), moved) };
+}
+
+fn decode_at(at: UVec2, strength: f32, k: &Params, source: &Texture, target: &Target) {
+    let g = UVec2::new(at.x + k.off_x, at.y + k.off_y);
     let pw = k.paper_white.max(1e-4);
-    let s: Vec4 = source.fetch(UVec2::new(id.x, id.y));
+    let s: Vec4 = source.fetch(at);
     let n = Vec3::new(decode1(saturate(s.x)), decode1(saturate(s.y)), decode1(saturate(s.z)));
     // still the game's own pixel
     let o: Vec4 = target.read(g);
@@ -111,7 +169,6 @@ pub fn decode(
         let held = if ratio > 4.0 { 4.0 } else { ratio };
         c *= (held * oy) / cy;
     }
-    let strength = k.color_strength.max(0.0);
     let blended = original + (c - original) * strength;
     unsafe { target.write(g, Vec4::new(blended.x.max(0.0), blended.y.max(0.0), blended.z.max(0.0), o.w)) };
 }

@@ -200,6 +200,8 @@ pub mod fsr3;
 /// DLSS 5 Neural Rendering on each eye after the game's DLSS (experimental, off at every start).
 #[cfg(feature = "rust-build")]
 pub mod neural_render;
+/// Neural Rendering on a region of each eye: the region, its history and its edge.
+pub mod nr_fovea;
 /// The D3D12 resource lifetime census (main's 1f8f77cf8): created / released / live per description and caller.
 pub mod resource_census;
 /// Native dynamic texture construction origins (main's 730f5d78a): the factory's callers, an optional ring.

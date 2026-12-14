@@ -14,7 +14,7 @@ fn serialize(device: &ID3D12Device, desc: &D3D12_ROOT_SIGNATURE_DESC) -> ID3D12R
         device.CreateRootSignature(0, core::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap()
     }
 }
-/// A root signature of 6 constants at b0 and one table (`srvs` SRVs, then `uavs` UAVs), with or without the linear
+/// A root signature of 8 constants at b0 and one table (`srvs` SRVs, then `uavs` UAVs), with or without the linear
 /// clamp sampler at s0: fsr3.rs's (2 + 5, a sampler) and neural_render.rs's codec (1 + 1).
 fn root(device: &ID3D12Device, srvs: u32, uavs: u32, sampler: bool) -> ID3D12RootSignature {
     let ranges = [
@@ -29,7 +29,7 @@ fn root(device: &ID3D12Device, srvs: u32, uavs: u32, sampler: bool) -> ID3D12Roo
     let params = [
         D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 6 } },
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 8 } },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
         D3D12_ROOT_PARAMETER {
@@ -242,6 +242,35 @@ fn nr_codec_main_and_rust_alike() {
         let (count, first) = differ(&decoded[0], &decoded[1]);
         assert_eq!(count, 0, "case {n} Decode: {count} of {} bytes differ (first at {first:?})", decoded[0].len());
         assert_ne!(decoded[1], game_bytes, "case {n}: the decode wrote nothing");
+
+        // DECODE SOFT: the same, with a 4-pixel edge on every other side
+        let soft = [w, h, paper_white.to_bits(), strength.to_bits(), ox, oy, 4.0f32.to_bits(), 0b0101];
+        let decode_soft = bench::fxc(super::CODEC, c"DecodeSoft", c"cs_5_0", 0);
+        let mut softened = Vec::new();
+        for code in [bench::bytecode(&decode_soft), bench::dxil(cvr_gpu::dxil::NR_DECODE_SOFT_CS)] {
+            b.upload(&target, &game_bytes);
+            let pso = b.pipeline(&root, code);
+            b.dispatch(&root, &pso, &[(1, 0)], Some((0, &soft)), [w.div_ceil(8), h.div_ceil(8), 1]);
+            softened.push(b.read(&target));
+        }
+        let (count, first) = differ(&softened[0], &softened[1]);
+        assert_eq!(count, 0, "case {n} DecodeSoft: {count} of {} bytes differ (first at {first:?})", softened[0].len());
+        assert_ne!(softened[1], decoded[1], "case {n}: the soft edge changed nothing");
+
+        // SHIFT MOTION: the area at the offset, plus (1.5, -0.25)
+        let shift = [w, h, 1.5f32.to_bits(), (-0.25f32).to_bits(), ox, oy, 0, 0];
+        let shift_motion = bench::fxc(super::CODEC, c"ShiftMotion", c"cs_5_0", 0);
+        b.srv(0, Some(&source), DXGI_FORMAT_UNKNOWN);
+        b.uav(1, Some(&proxy), DXGI_FORMAT_UNKNOWN);
+        let mut shifted = Vec::new();
+        for code in [bench::bytecode(&shift_motion), bench::dxil(cvr_gpu::dxil::NR_SHIFT_MOTION_CS)] {
+            b.upload(&proxy, &vec![0u8; (w * h * 8) as usize]);
+            let pso = b.pipeline(&root, code);
+            b.dispatch(&root, &pso, &[(1, 0)], Some((0, &shift)), [w.div_ceil(8), h.div_ceil(8), 1]);
+            shifted.push(b.read(&proxy));
+        }
+        let (count, first) = differ(&shifted[0], &shifted[1]);
+        assert_eq!(count, 0, "case {n} ShiftMotion: {count} of {} bytes differ (first at {first:?})", shifted[0].len());
     }
 }
 

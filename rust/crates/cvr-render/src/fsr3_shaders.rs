@@ -146,7 +146,7 @@ void Warp(uint3 id : SV_DispatchThreadID) {
 
 /// NeuralRender.cpp's kCodecHLSL: Encode, Decode.
 pub(crate) const CODEC: &str = r#"
-cbuffer K : register(b0) { uint W; uint H; float PaperWhite; float ColorStrength; uint OffX; uint OffY; };
+cbuffer K : register(b0) { uint W; uint H; float PaperWhite; float ColorStrength; uint OffX; uint OffY; float Feather; uint Sides; };
 Texture2D<float4>   Src : register(t0);
 RWTexture2D<float4> Dst : register(u0);
 
@@ -162,12 +162,10 @@ void Encode(uint3 id : SV_DispatchThreadID) {
     Dst[id.xy] = float4(SrgbEncode(c), 1.0);
 }
 
-[numthreads(8,8,1)]
-void Decode(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= W || id.y >= H) return;
-    uint2 g = id.xy + uint2(OffX, OffY);
+void DecodeAt(uint2 at, float strength) {
+    uint2 g = at + uint2(OffX, OffY);
     float pw = max(1e-4, PaperWhite);
-    float3 n = SrgbDecode(saturate(Src[id.xy].rgb));
+    float3 n = SrgbDecode(saturate(Src[at].rgb));
     float4 o = Dst[g];
     float ny = dot(n, float3(0.2126, 0.7152, 0.0722));
     if (ny <= 1e-5) return;
@@ -175,7 +173,39 @@ void Decode(uint3 id : SV_DispatchThreadID) {
     float oy = dot(max(0.0.xxx, o.rgb), float3(0.2126, 0.7152, 0.0722));
     float cy = dot(max(0.0.xxx, c), float3(0.2126, 0.7152, 0.0722));
     if (oy > 1e-5 && cy > 1e-5) c *= (clamp(cy / oy, 0.0, 4.0) * oy) / cy;
-    Dst[g] = float4(max(0.0.xxx, lerp(o.rgb, c, max(0.0, ColorStrength))), o.a);
+    Dst[g] = float4(max(0.0.xxx, lerp(o.rgb, c, strength)), o.a);
+}
+
+[numthreads(8,8,1)]
+void Decode(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= W || id.y >= H) return;
+    DecodeAt(id.xy, max(0.0, ColorStrength));
+}
+
+// Foveated: the strength falls to nothing over Feather pixels toward each side of the region that lies inside the eye.
+[numthreads(8,8,1)]
+void DecodeSoft(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= W || id.y >= H) return;
+    float w = 1.0;
+    if (Feather > 0.0) {
+        float2 p = float2(id.xy) + 0.5;
+        float d = Feather;
+        if (Sides & 1) d = min(d, p.x);
+        if (Sides & 2) d = min(d, p.y);
+        if (Sides & 4) d = min(d, float(W) - p.x);
+        if (Sides & 8) d = min(d, float(H) - p.y);
+        float t = saturate(d / Feather);
+        w = t * t * (3.0 - 2.0 * t);
+    }
+    DecodeAt(id.xy, max(0.0, ColorStrength) * w);
+}
+
+// Foveated: the region's motion vectors plus how far the region moved (PaperWhite, ColorStrength).
+[numthreads(8,8,1)]
+void ShiftMotion(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= W || id.y >= H) return;
+    float4 m = Src[id.xy + uint2(OffX, OffY)];
+    Dst[id.xy] = float4(m.xy + float2(PaperWhite, ColorStrength), m.zw);
 }
 "#;
 
