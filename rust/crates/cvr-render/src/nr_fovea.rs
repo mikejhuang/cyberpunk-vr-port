@@ -171,6 +171,18 @@ pub fn edge_pixels(region: Region, edge_percent: f32) -> f32 {
     region.width.min(region.height) as f32 * edge_percent / 100.0
 }
 
+/// The video memory, in MB, one context of this size is taken to cost: the NR feature and its textures. A fit from
+/// above to what a 32 GB RTX 5090 showed, from 400-540 MB at 2284x954 to 1.6-2.4 GB at 4080x4768.
+pub fn context_mb(w: u32, h: u32) -> f64 {
+    400.0 + f64::from(w) * f64::from(h) * 100.0 / 1_048_576.0
+}
+
+/// Whether `contexts` new contexts of this size fit in what is left of the process's video memory budget (MB). Past the
+/// budget the driver pages, and a card that runs far past it has crashed the game.
+pub fn fits(used_mb: f64, budget_mb: f64, w: u32, h: u32, contexts: u32) -> bool {
+    used_mb + context_mb(w, h) * f64::from(contexts) <= budget_mb
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +267,15 @@ mod tests {
         assert_eq!(step(Some((here, render)), at(40.0, [0.5, 0.5]), render, [1.0, 1.0]), Step::Reset);
         assert_eq!(step(Some((here, [1020, 1192])), here, render, [1.0, 1.0]), Step::Reset);
         assert_eq!(step(Some((here, render)), at(30.0, [0.52, 0.5]), render, [0.0, 0.0]), Step::Reset);
+    }
+
+    #[test]
+    fn a_size_that_does_not_fit_the_budget_is_refused() {
+        // the two logged crashes: both eyes at full size
+        assert!(!fits(27929.0, 30014.0, 4080, 4768, 2));
+        assert!(!fits(28115.0, 30083.0, 4080, 4768, 2));
+        // the first start of a session, both eyes at 56 %
+        assert!(fits(26554.0, 29019.0, 2284, 2670, 2));
     }
 
     #[test]

@@ -527,6 +527,9 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 static PRESENT_FRAME: AtomicU32 = AtomicU32::new(0);
+/// The last size refused for video memory: what it needs and what is left, in MB. 0 once a context is made.
+static SHORT_NEEDS_MB: AtomicU32 = AtomicU32::new(0);
+static SHORT_LEFT_MB: AtomicU32 = AtomicU32::new(0);
 static PASSES_SINCE_PRESENT: AtomicU32 = AtomicU32::new(0);
 
 // ---- the detours' originals (MinHook's trampolines) -----------------------------------------------------------------
@@ -650,7 +653,8 @@ impl State {
 
     /// The NR feature of `handle` at this size: found, or made (its parameter object filled for a native pass -- colour
     /// and output the same size, Upscaling 0: the upscaling contract was refused, 0xBAD00005).
-    unsafe fn context_for(&mut self, handle: usize, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, w: u32, h: u32) -> Option<usize> {
+    /// `eyes`: the contexts this size is for, one an eye. None also while there is not the video memory for them.
+    unsafe fn context_for(&mut self, handle: usize, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, w: u32, h: u32, eyes: u32) -> Option<usize> {
         let now = PRESENT_FRAME.load(Relaxed);
         // A region's size is the feature's size: after a change the old one's textures and history are only memory.
         // Kept a few frames, for the commands still in flight.
@@ -692,6 +696,20 @@ impl State {
         };
         let n = self.ngx?;
         let before = self.vram(device.GetAdapterLuid());
+        // The first eye asks for room for both, so that one eye is not made and the other refused.
+        let others = self.contexts.iter().filter(|c| c.handle != 0 && c.w == w && c.h == h).count() as u32;
+        let wanted = eyes.saturating_sub(others).max(1);
+        if let Some((used, budget)) = before {
+            if !crate::nr_fovea::fits(used, budget, w, h, wanted) {
+                let needs = crate::nr_fovea::context_mb(w, h) * f64::from(wanted);
+                let left = (budget - used).max(0.0);
+                SHORT_LEFT_MB.store(left as u32, Relaxed);
+                if SHORT_NEEDS_MB.swap(needs as u32, Relaxed) != needs as u32 {
+                    log(&format!("[nr] {w}x{h} not made: it needs about {needs:.0} MB of video memory, {left:.0} MB of the {budget:.0} MB budget is left\n"));
+                }
+                return None;
+            }
+        }
         // the core's capability block, one per feature (the block a feature is built with carries its callbacks)
         let mut params: *mut c_void = core::ptr::null_mut();
         let capability: unsafe extern "C" fn(*mut *mut c_void) -> u32 = core::mem::transmute(n.capability);
@@ -752,6 +770,7 @@ impl State {
         let broken = color.is_none() || output.is_none() || self.codec.is_none();
         let created = PRESENT_FRAME.load(Relaxed);
         self.contexts[index] = Context { handle, feature: feature as usize, params: params as usize, color, output, w, h, broken, fresh: true, created, history: None, moved_motion: None, used: created };
+        SHORT_NEEDS_MB.store(0, Relaxed);
         put!(CyberpunkVR_NrContexts, self.live());
         let after = self.vram(device.GetAdapterLuid());
         let now = windows::Win32::System::SystemInformation::GetLocalTime();
@@ -1234,7 +1253,7 @@ unsafe fn after_evaluate(list: *mut c_void, handle: *const c_void, params: *cons
     let (output_area, motion_area, depth_area) =
         plan.map_or((areas.output, areas.motion, areas.depth), |p| (p.output, p.motion, p.depth));
     let (w, h) = (output_area.width, output_area.height);
-    let Some(index) = s.context_for(handle as usize, &device, list, w, h) else { return };
+    let Some(index) = s.context_for(handle as usize, &device, list, w, h, if per_eye { 2 } else { 1 }) else { return };
     let c = &s.contexts[index];
     // made in this frame: its set-up goes through the game's submit first, the first evaluate is the next frame's
     if c.broken || c.w != w || c.h != h || c.created == frame {
@@ -1562,6 +1581,12 @@ pub fn draw_controls() {
     } else {
         let n = get!(CyberpunkVR_NrContexts);
         ui::text_colored(green, c"Running: %d eye context%s", &[Arg::I(n), Arg::S(if n == 1 { c"".as_ptr() } else { c"s".as_ptr() })]);
+    }
+    let needs = SHORT_NEEDS_MB.load(Relaxed);
+    if needs != 0 && get!(CyberpunkVR_NrEnable) != 0 {
+        let gb = |mb: u32| Arg::F(f64::from(mb) / 1024.0);
+        ui::text_colored(amber, c"Not enough video memory for this size: about %.1f GB needed, %.1f GB left.", &[gb(needs), gb(SHORT_LEFT_MB.load(Relaxed))]);
+        ui::text_wrapped(c"Showing the game's picture. Make the region smaller, or lower the game's settings.", &[]);
     }
     draw_foveation();
     if get!(CyberpunkVR_NrEnable) == 0 {
