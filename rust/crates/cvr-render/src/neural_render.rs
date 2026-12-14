@@ -654,10 +654,15 @@ impl State {
         let now = PRESENT_FRAME.load(Relaxed);
         // A region's size is the feature's size: after a change the old one's textures and history are only memory.
         // Kept a few frames, for the commands still in flight.
+        let mut retiring = false;
         for i in 0..self.contexts.len() {
             let c = &self.contexts[i];
-            if c.handle == handle && (c.w != w || c.h != h) && now.wrapping_sub(c.used) > RETIRE_FRAMES {
-                self.release_context(i, "the size changed");
+            if c.handle == handle && (c.w != w || c.h != h) {
+                if now.wrapping_sub(c.used) > RETIRE_FRAMES {
+                    self.release_context(i, "the size changed");
+                } else {
+                    retiring = true;
+                }
             }
         }
         let mut free = None;
@@ -671,6 +676,11 @@ impl State {
             if c.handle == 0 && free.is_none() {
                 free = Some(i);
             }
+        }
+        // The new size waits for the old one's release: both at once can be more video memory than there is. The eye
+        // shows the game's own picture until then.
+        if retiring {
+            return None;
         }
         let index = match free {
             Some(i) => i,
